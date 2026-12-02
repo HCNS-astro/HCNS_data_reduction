@@ -177,6 +177,16 @@ time. This matters because most individual archival programs only have 1-2
 targets — without flattening, most of `--ncpu` would sit idle while a
 single-target program ran alone before moving to the next.
 
+**Progress and console output.** Each stage (prep, photometry, ASTs) shows a
+progress bar counting the targets that need that step, with the elapsed time
+and a rough ETA; `--ast` shows one bar over all its iterations. The bars are
+only drawn when the output is a terminal, so redirected output (e.g. `nohup`)
+and the log files are unchanged. dolphot's own output goes only to each
+target's `<target>_dolphot.log`, not the terminal; the terminal shows the
+script's messages, which are also in `HCNS_dolphot.log` (or
+`HCNS_dolphot_archival.log`, `HCNS_dolphot_ast.log`). Targets run in parallel
+threads in both modes, each with its own log.
+
 **Filter selection.** dolphot's `fakelist` tool only makes artificial stars in
 two bands, so before any files are copied `prep_dolphot` picks exactly two
 filters from the target's DRC images: `F814W` (`RED_FILTER`) is always the red

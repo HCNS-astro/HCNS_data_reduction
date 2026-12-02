@@ -1,7 +1,8 @@
 import os, sys, re, glob, numpy, argparse
-import shutil, subprocess, logging, warnings, time, textwrap
+import shutil, subprocess, logging, warnings, time, textwrap, threading
 from astropy.io import fits
 from joblib import Parallel, delayed
+from tqdm import tqdm
 
 code_dir = os.getcwd()
 
@@ -80,8 +81,18 @@ def _header_filter(imgpath, instrument):
     return filtername
 
 
-def make_logger(name, filename, level=logging.INFO):
-    """Create a logger that writes to both a file and stdout.
+class _TqdmHandler(logging.StreamHandler):
+    """Console handler that writes through tqdm, so log lines appear above any
+    progress bar instead of breaking it."""
+    def emit(self, record):
+        try:
+            tqdm.write(self.format(record), file=self.stream)
+        except Exception:
+            self.handleError(record)
+
+
+def make_logger(name, filename, level=logging.INFO, console=True):
+    """Create a logger that writes to a file and, optionally, stdout.
 
     Parameters
     ----------
@@ -91,11 +102,15 @@ def make_logger(name, filename, level=logging.INFO):
         Path to the log file (opened in append mode).
     level : int, optional
         Logging level threshold; default is ``logging.INFO``.
+    console : bool, optional
+        Also write to stdout (through tqdm, above any progress bar). Default
+        ``True``; the per-target dolphot logs use ``False``, so dolphot's own
+        output goes only to their files.
 
     Returns
     -------
     logging.Logger
-        Configured logger with file and console handlers attached.
+        Configured logger with file (and console) handlers attached.
     """
     logger = logging.getLogger(name)
     logger.setLevel(level)
@@ -112,12 +127,12 @@ def make_logger(name, filename, level=logging.INFO):
 
     fh = logging.FileHandler(filename, encoding="utf-8", mode="a")
     fh.setFormatter(formatter)
-
-    ch = logging.StreamHandler(sys.stdout)
-    ch.setFormatter(formatter)
-
     logger.addHandler(fh)
-    logger.addHandler(ch)
+
+    if console:
+        ch = _TqdmHandler(sys.stdout)
+        ch.setFormatter(formatter)
+        logger.addHandler(ch)
     return logger
 
 def close_logger(logger_instance):
@@ -182,11 +197,16 @@ def _write_atomic(path, text):
     os.replace(tmp, path)
 
 
+# warnings.catch_warnings changes process-wide state, so checks running in parallel
+# threads could record each other's warnings; they take turns instead.
+_FITS_CHECK_LOCK = threading.Lock()
+
+
 def _fits_problem(path):
     """Return ``None`` if a FITS file reads completely (and its checksums match,
     for files that carry CHECKSUM/DATASUM keywords), else a short description.
     Catches files truncated by an interrupted download or copy."""
-    with warnings.catch_warnings(record=True) as caught:
+    with _FITS_CHECK_LOCK, warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         try:
             with fits.open(path, checksum=True) as hdul:
@@ -488,7 +508,8 @@ def prep_dolphot(target, data_dir, reduct_dir, CTE=False, align_iter=5, verbose=
         global_logger.info(f'{dolphot_dir} created.')
 
     #Create log for dolphot run for this target
-    dolphot_logger = make_logger(f"dolphot:{dolphot_dir}", filename=os.path.join(dolphot_dir, f"{target}_dolphot.log"))
+    dolphot_logger = make_logger(f"dolphot:{dolphot_dir}", filename=os.path.join(dolphot_dir, f"{target}_dolphot.log"),
+                                 console=False)
 
     #Find all raw files that were downloaded: exposures of the kind used (FLT or FLC),
     #and of the other kind, to check that none is missing
@@ -858,7 +879,8 @@ def run_dolphot(target, reduct_dir, fake_stars=False, verbose=False, iteration=N
     dolphot_dir = os.path.join(reduct_dir,target)
 
     #Open log for dolphot run for this target
-    dolphot_logger = make_logger(f"dolphot:{dolphot_dir}", filename=os.path.join(dolphot_dir, f"{target}_dolphot.log"))
+    dolphot_logger = make_logger(f"dolphot:{dolphot_dir}", filename=os.path.join(dolphot_dir, f"{target}_dolphot.log"),
+                                 console=False)
 
     #Remove align only parameter
     with open(os.path.join(dolphot_dir,'phot_pars'), 'r') as file:
@@ -1036,11 +1058,30 @@ def _held(path):
     return True
 
 
+def _has(path, reduct_dir, marker):
+    """True if ``marker`` (e.g. ``dolphot.done``) exists in the target's reduction directory."""
+    return os.path.isfile(os.path.join(reduct_dir, os.path.basename(path), marker))
+
+
+# What each step needs, used both by the workers and for the progress-bar totals.
+def _needs_prep(path, reduct_dir):
+    return not _has(path, reduct_dir, 'align.done') and not _has(path, reduct_dir, 'align.failed')
+
+def _needs_photometry(path, reduct_dir):
+    return _has(path, reduct_dir, 'align.done') and not _has(path, reduct_dir, 'dolphot.done')
+
+def _needs_ast(path, reduct_dir):
+    return _has(path, reduct_dir, 'dolphot.done') and not _has(path, reduct_dir, 'fakestars.done')
+
+def _needs_extra_ast(path, reduct_dir, iteration):
+    return _has(path, reduct_dir, 'dolphot.done') and not _has(path, reduct_dir, f'fakestars_{iteration:02d}.done')
+
+
 def _prep_dolphot(path, data_dir, reduct_dir):
     """Joblib worker: prep dolphot for a single target if not already done.
 
-    Skips silently if ``align.done`` or ``align.failed`` already exists in
-    the target's reduction directory.
+    Skips if ``align.done`` or ``align.failed`` already exists in the target's
+    reduction directory. Returns True if prep was run (for the progress bar).
 
     Parameters
     ----------
@@ -1053,13 +1094,15 @@ def _prep_dolphot(path, data_dir, reduct_dir):
     """
     target = str(os.path.split(path)[1])
 
-    if os.path.isfile(os.path.join(reduct_dir, target, "align.failed")):
+    if _has(path, reduct_dir, 'align.failed'):
         global_logger.warning(f'Dolphot prep for {target} already ran, but alignment failed. Skipping.')
-    elif not os.path.isfile(os.path.join(reduct_dir, target, "align.done")):
-        try:
-            tmp = prep_dolphot(target, data_dir, reduct_dir, CTE=CTE)
-        except Exception:
-            global_logger.exception(f'Dolphot prep failed for {target}.')
+    if not _needs_prep(path, reduct_dir):
+        return False
+    try:
+        prep_dolphot(target, data_dir, reduct_dir, CTE=CTE)
+    except Exception:
+        global_logger.exception(f'Dolphot prep failed for {target}.')
+    return True
 
 
 def _run_dolphot_if_ready(path, reduct_dir, fake_stars=False):
@@ -1067,7 +1110,7 @@ def _run_dolphot_if_ready(path, reduct_dir, fake_stars=False):
 
     For a standard photometry run, requires ``align.done``.  For an AST run
     (``fake_stars=True``), requires ``dolphot.done`` and the absence of
-    ``fakestars.done``.
+    ``fakestars.done``. Returns True if dolphot was run (for the progress bar).
 
     Parameters
     ----------
@@ -1082,16 +1125,16 @@ def _run_dolphot_if_ready(path, reduct_dir, fake_stars=False):
     target = str(os.path.split(path)[1])
 
     if fake_stars:
-        if (os.path.isfile(os.path.join(reduct_dir, target, "dolphot.done")) and
-            not os.path.isfile(os.path.join(reduct_dir, target, "fakestars.done"))):
-            tmp = run_dolphot(target, reduct_dir, fake_stars=True)
-    else:
-        if not os.path.isfile(os.path.join(reduct_dir, target, "align.done")):
-            global_logger.warning(f'Alignment incomplete for {target}. Skipping.')
-        elif not os.path.isfile(os.path.join(reduct_dir, target, "dolphot.done")):
-            tmp = run_dolphot(target, reduct_dir)
-
-
+        if not _needs_ast(path, reduct_dir):
+            return False
+        run_dolphot(target, reduct_dir, fake_stars=True)
+        return True
+    if not _has(path, reduct_dir, 'align.done'):
+        global_logger.warning(f'Alignment incomplete for {target}. Skipping.')
+    if not _needs_photometry(path, reduct_dir):
+        return False
+    run_dolphot(target, reduct_dir)
+    return True
 
 
 def _run_extra_ast_if_ready(path, reduct_dir, iteration):
@@ -1099,7 +1142,8 @@ def _run_extra_ast_if_ready(path, reduct_dir, iteration):
 
     Requires ``dolphot.done``.  If the standard AST (``fakestars.done``) has
     not yet run, it is run first before proceeding with the extra iteration.
-    Skips silently if ``fakestars_{iteration:02d}.done`` already exists.
+    Skips if ``fakestars_{iteration:02d}.done`` already exists. Returns True if
+    the iteration was run (for the progress bar).
 
     Parameters
     ----------
@@ -1111,17 +1155,33 @@ def _run_extra_ast_if_ready(path, reduct_dir, iteration):
         Iteration number (1--9); controls the output ``.fake`` filename suffix
         and the ``fakestars_NN.done`` marker written on completion.
     """
+    if not _needs_extra_ast(path, reduct_dir, iteration):
+        return False   # photometry not finished, or this iteration already done
     target = os.path.basename(path)
-    target_dir = os.path.join(reduct_dir, target)
-
-    if not os.path.isfile(os.path.join(target_dir, "dolphot.done")):
-        return  # real photometry not complete; skip
-
-    if not os.path.isfile(os.path.join(target_dir, "fakestars.done")):
+    if _needs_ast(path, reduct_dir):
         run_dolphot(target, reduct_dir, fake_stars=True)
+    run_dolphot(target, reduct_dir, fake_stars=True, iteration=iteration)
+    return True
 
-    if not os.path.isfile(os.path.join(target_dir, f"fakestars_{iteration:02d}.done")):
-        run_dolphot(target, reduct_dir, fake_stars=True, iteration=iteration)
+
+def _progress(desc, total, unit='target'):
+    """A progress bar over ``total`` jobs. It is only shown when the output is a
+    terminal (``disable=None``), so redirected output and the logs are unchanged,
+    and not at all when there is nothing to do."""
+    return tqdm(total=total, desc=desc, unit=unit, file=sys.stdout, disable=None if total else True,
+                dynamic_ncols=True,
+                bar_format='{desc}: {n_fmt}/{total_fmt} {unit}s |{bar}| {elapsed} elapsed, ETA {remaining}')
+
+
+def _run_all(func, jobs, bar):
+    """Run ``func(*job)`` for every job, up to ``N_CPU`` at a time in threads (the
+    work is done by dolphot subprocesses), and advance ``bar`` each time a job that
+    had work to do finishes (``func`` returns True). Each target appears at most
+    once in ``jobs``, so no two threads share a target's log."""
+    for did_work in Parallel(n_jobs=N_CPU, prefer='threads', return_as='generator_unordered')(
+            delayed(func)(*job) for job in jobs):
+        if did_work:
+            bar.update(1)
 
 
 # The dolphot tools this script runs. They are called by name, so the versions used
@@ -1188,11 +1248,12 @@ if args.archival:
             all_path_reduct.append((path, this_reduct_dir))
 
     if args.ast:
-        for iteration in range(1, 10):
-            global_logger.info(f'Running extra AST iteration {iteration:02d} across all archival programs.')
-            Parallel(n_jobs=N_CPU, prefer='threads')(
-                delayed(_run_extra_ast_if_ready)(path, rdir, iteration)
-                for path, rdir in all_path_reduct)
+        total = sum(_needs_extra_ast(path, rdir, it) for it in range(1, 10) for path, rdir in all_path_reduct)
+        with _progress('Extra ASTs', total, unit='run') as bar:
+            for iteration in range(1, 10):
+                global_logger.info(f'Running extra AST iteration {iteration:02d} across all archival programs.')
+                bar.set_description_str(f'Extra ASTs (iteration {iteration}/9)')
+                _run_all(_run_extra_ast_if_ready, [(path, rdir, iteration) for path, rdir in all_path_reduct], bar)
     else:
         if args.hold_recent is not None:
             all_path_reduct = [(path, rdir) for path, rdir in all_path_reduct if not _held(path)]
@@ -1201,28 +1262,26 @@ if args.archival:
                 _redo_stale(path, rdir)
             _check_image_type(path, rdir)
         global_logger.info('Running dolphot prep across all archival programs.')
-        Parallel(n_jobs=N_CPU, prefer='threads')(
-            delayed(_prep_dolphot)(path, os.path.dirname(path), rdir)
-            for path, rdir in all_path_reduct)
+        with _progress('Prep', sum(_needs_prep(path, rdir) for path, rdir in all_path_reduct)) as bar:
+            _run_all(_prep_dolphot, [(path, os.path.dirname(path), rdir) for path, rdir in all_path_reduct], bar)
         global_logger.info('Running dolphot across all archival programs.')
         for path, rdir in all_path_reduct:
             _check_stale(path, rdir)
-        Parallel(n_jobs=N_CPU, prefer='threads')(
-            delayed(_run_dolphot_if_ready)(path, rdir, fake_stars=False)
-            for path, rdir in all_path_reduct)
+        with _progress('Photometry', sum(_needs_photometry(path, rdir) for path, rdir in all_path_reduct)) as bar:
+            _run_all(_run_dolphot_if_ready, [(path, rdir, False) for path, rdir in all_path_reduct], bar)
         global_logger.info('Running ASTs across all archival programs.')
-        Parallel(n_jobs=N_CPU, prefer='threads')(
-            delayed(_run_dolphot_if_ready)(path, rdir, fake_stars=True)
-            for path, rdir in all_path_reduct)
+        with _progress('ASTs', sum(_needs_ast(path, rdir) for path, rdir in all_path_reduct)) as bar:
+            _run_all(_run_dolphot_if_ready, [(path, rdir, True) for path, rdir in all_path_reduct], bar)
 
 elif args.ast:
     paths = [p for p in glob.glob(os.path.join(data_dir, "*"))
              if os.path.isdir(p) and os.path.basename(p) != 'archival']
-    for iteration in range(1, 10):
-        global_logger.info(f'Running extra AST iteration {iteration:02d}.')
-        Parallel(n_jobs=N_CPU)(
-            delayed(_run_extra_ast_if_ready)(path, reduct_dir, iteration)
-            for path in paths)
+    total = sum(_needs_extra_ast(path, reduct_dir, it) for it in range(1, 10) for path in paths)
+    with _progress('Extra ASTs', total, unit='run') as bar:
+        for iteration in range(1, 10):
+            global_logger.info(f'Running extra AST iteration {iteration:02d}.')
+            bar.set_description_str(f'Extra ASTs (iteration {iteration}/9)')
+            _run_all(_run_extra_ast_if_ready, [(path, reduct_dir, iteration) for path in paths], bar)
 
 else:
     #Prep dolphot
@@ -1236,28 +1295,22 @@ else:
         if args.redo_stale:
             _redo_stale(path, reduct_dir)
         _check_image_type(path, reduct_dir)
-    Parallel(n_jobs=N_CPU)(
-        delayed(_prep_dolphot)(path, data_dir, reduct_dir)
-        for path in paths
-    )
+    with _progress('Prep', sum(_needs_prep(path, reduct_dir) for path in paths)) as bar:
+        _run_all(_prep_dolphot, [(path, data_dir, reduct_dir) for path in paths], bar)
 
     #Run dolphot
     global_logger.info(f'Running dolphot for all downloaded targets.')
 
     for path in paths:
         _check_stale(path, reduct_dir)
-    Parallel(n_jobs=N_CPU)(
-        delayed(_run_dolphot_if_ready)(path, reduct_dir, fake_stars=False)
-        for path in paths
-    )
+    with _progress('Photometry', sum(_needs_photometry(path, reduct_dir) for path in paths)) as bar:
+        _run_all(_run_dolphot_if_ready, [(path, reduct_dir, False) for path in paths], bar)
 
     #Run ASTs
     global_logger.info(f'Running ASTs for all available targets.')
 
-    Parallel(n_jobs=N_CPU)(
-        delayed(_run_dolphot_if_ready)(path, reduct_dir, fake_stars=True)
-        for path in paths
-    )
+    with _progress('ASTs', sum(_needs_ast(path, reduct_dir) for path in paths)) as bar:
+        _run_all(_run_dolphot_if_ready, [(path, reduct_dir, True) for path in paths], bar)
 
 n_stale = _write_stale_list()
 global_logger.info(f'{n_stale} target(s) with data newer than their photometry, listed in {STALE_LIST}.')
