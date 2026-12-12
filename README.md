@@ -63,6 +63,8 @@ Downloads DRC (drizzled mosaic, used as the dolphot reference image), FLC
 - `--targets` — HCNS mode only. Restrict to observations whose `dataURL`
   matches an entry in `good_obs.list`.
 - `--archival` — switch to archival mode (see below).
+- `--new-only` — only download files not yet on disk (or incomplete there),
+  without checking the files already downloaded for new versions (see below).
 
 **HCNS mode (default):** queries proposal 18061 ("Hubble Census of Nearby
 Satellites"), excludes anything in `bad_obs.list`, downloads one directory
@@ -97,7 +99,14 @@ an excluded record, whichever record it comes through: an entry naming an
 association (e.g. `JFFV14010`) does not appear in the names of its member
 exposures (`jffv14z0q_flc.fits`, …), which the HAP records also list.
 
-**Files already downloaded** are checked against MAST on every run. MAST
+**Which files are downloaded:** files not yet on disk, and files whose size
+differs from the size MAST lists for them (e.g. after an interrupted download).
+Each file is downloaded under a temporary name (`*.fits.part`) and renamed
+only once complete, so an interrupted download never leaves a partial file or
+replaces a good one. A file listed under several observation records is
+downloaded once.
+
+**Files already downloaded** are also checked against MAST on every run. MAST
 reprocesses data when STScI delivers new calibration reference files, such as
 the darks for the observation dates (typically 2–6 weeks after the
 observations), and the file size usually stays the same, so a size check would
@@ -105,12 +114,33 @@ keep the old version. For each file already on disk, the script reads the
 archive copy's primary header (a ranged request, not a full download) and
 compares its processing time (`PROCTIME`), processing date, calibration
 context (`CRDS_CTX`) and software versions with the local copy's. A file that
-differs is downloaded again, under a temporary name that replaces the old file
-only once complete, and the change is logged, e.g.
+differs is downloaded again and the change is logged, e.g.
 `PROCTIME 61342.1 -> 61353.80, CRDS_CTX hst_1368.pmap -> hst_1372.pmap`. The
 new files are newer than the photometry, so their targets appear in
 `HCNS_dolphot_stale.txt`, and `HCNS_dolphot.py --redo-stale` reduces them
-again. If MAST can't be reached, files are kept unless their size differs.
+again. A file whose archive copy can't be read is kept, and checked again on
+the next run.
+
+**`--new-only`** skips that check, so it makes no request to MAST for the
+files already on disk, only the queries for the observations and their product
+lists. It is the quick way to pick up new observations. Run without it from
+time to time to pick up the files MAST has reprocessed.
+
+**When MAST is slow or unavailable:** every request to MAST has a timeout
+(30 s to connect, 300 s waiting for data). astroquery sets none on its MAST
+queries, so a connection MAST stops answering would otherwise wait forever. A
+request that times out, loses its connection or gets a server error (e.g.
+`504 Gateway Time-out`) is tried again after 30, 60 and 120 s. Each retry is
+logged and shown in the terminal. A target that still fails is skipped, and
+the run carries on with the next one. The targets skipped are listed at the
+end, in the terminal and the log, and the script then exits with status 1.
+Running it again picks up where it stopped. If three targets in a row fail,
+MAST is probably down, and the run stops. If the initial query for the
+observations fails, the run stops straight away.
+
+**Terminal output:** a progress bar over the targets, plus retries, failed
+targets and reprocessed files. Everything else, including each file
+downloaded, goes to `HCNS_download.log` (or `HCNS_archival_download.log`).
 
 Ctrl+C requests a graceful stop after the current target finishes; a second
 Ctrl+C forces an immediate exit.

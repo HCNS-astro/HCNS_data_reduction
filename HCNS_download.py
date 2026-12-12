@@ -9,12 +9,19 @@ and CALACS pipelines:
 * **FLT** – flat-fielded individual exposures, used when CTE correction is
   not applied (see ``CTE`` flag in ``HCNS_dolphot.py``).
 
-Files already downloaded are checked against MAST: if the archive copy has
-been reprocessed since (different processing time, calibration context or
-software version in its primary header), the new version is downloaded in its
-place. MAST reprocesses data when new calibration reference files, such as the
-darks for the observation date, are delivered, often weeks after the
-observations.
+Files not yet on disk, or whose size differs from the size MAST lists for them
+(e.g. after an interrupted download), are downloaded. Files already downloaded
+are also checked against MAST: if the archive copy has been reprocessed since
+(different processing time, calibration context or software version in its
+primary header), the new version is downloaded in its place. MAST reprocesses
+data when new calibration reference files, such as the darks for the
+observation date, are delivered, often weeks after the observations.
+``--new-only`` skips this check.
+
+Every request to MAST has a timeout, and one that times out, loses its
+connection or gets a server error is tried again. A target that still fails is
+skipped and listed at the end of the run; running the script again picks up
+where it stopped.
 
 Flags
 -----
@@ -29,6 +36,10 @@ Flags
     sample table and filtered by ``archival_bad_obs.list``.  If
     ``archival_targets.list`` is non-empty, only observations whose dataURL
     matches a listed string are downloaded.
+--new-only
+    Only download files not yet on disk (or incomplete there), without
+    checking the files already downloaded for new versions.  Quicker; run
+    without it from time to time to pick up the files MAST has reprocessed.
 
 Outputs (HCNS mode)
 -------------------
@@ -43,13 +54,16 @@ Outputs (archival mode)
 HCNS_archival_download.log
 """
 from astroquery.mast import Observations
+from astroquery.exceptions import RemoteServiceError, TimeoutError as MastTimeoutError
 from astropy.io import fits
 from astropy.table import Table
 from concurrent.futures import ThreadPoolExecutor
+from requests.adapters import HTTPAdapter
 import argparse
 import os
 import signal
 import sys
+import time
 import requests
 import tqdm
 import numpy as np
@@ -68,6 +82,10 @@ parser.add_argument('--targets', action='store_true',
 parser.add_argument('--archival', action='store_true',
                     help='Download archival data for projects listed in '
                          'archival_projects.list.')
+parser.add_argument('--new-only', action='store_true',
+                    help='Only download files not yet on disk (or incomplete), without checking the '
+                         'files already downloaded for new versions reprocessed by MAST. Quicker; '
+                         'run without it from time to time to pick those up.')
 args = parser.parse_args()
 
 
@@ -86,6 +104,9 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
     level=logging.INFO
 )
+logging.info(f'Started: {" ".join(["HCNS_download.py"] + sys.argv[1:])}')
+if args.new_only:
+    logging.info('--new-only: files already downloaded are not checked for new versions.')
 
 
 # ---------------------------------------------------------------------------
@@ -111,15 +132,154 @@ signal.signal(signal.SIGINT, _request_stop)
 
 
 # ---------------------------------------------------------------------------
+# Timeouts and retries for requests to MAST
+# ---------------------------------------------------------------------------
+
+# astroquery sends its MAST queries without a timeout, so a connection that MAST
+# stops answering would wait forever. Every request gets these timeouts instead,
+# and a request that times out, loses its connection or gets a server error
+# (e.g. "504 Gateway Time-out" when MAST is busy) is tried again, after waits of
+# 30, 60 and 120 s.
+MAST_TIMEOUT = (30, 300)     # s: to connect, and to wait for data (a slow MAST can take minutes)
+MAST_ATTEMPTS = 4            # tries per request
+MAST_RETRY_WAIT = 30         # s before the first retry, doubled before each next one
+MAX_FAILED_IN_A_ROW = 3      # targets failing in a row after which the run stops
+
+
+class _TimeoutAdapter(HTTPAdapter):
+    """Gives the requests sent without a timeout ``MAST_TIMEOUT``."""
+    def send(self, request, timeout=None, **kwargs):
+        return super().send(request, timeout=MAST_TIMEOUT if timeout is None else timeout, **kwargs)
+
+
+if hasattr(Observations, '_session'):
+    for _prefix in ('https://', 'http://'):
+        Observations._session.mount(_prefix, _TimeoutAdapter())
+else:
+    logging.warning('astroquery has no _session to set a timeout on; MAST queries have no timeout.')
+
+
+class _IncompleteDownload(Exception):
+    """A download that ended with a different number of bytes than MAST lists for the file."""
+
+
+def _describe(e):
+    """A short description of a failed request."""
+    if isinstance(e, requests.exceptions.HTTPError) and e.response is not None:
+        return f'HTTP {e.response.status_code} {e.response.reason}'
+    if isinstance(e, requests.exceptions.Timeout) or 'timed out' in str(e):
+        return 'timed out'
+    if isinstance(e, requests.exceptions.ChunkedEncodingError):
+        return 'connection broken during the download'
+    text = f'{type(e).__name__}: {e}'
+    return text if len(text) <= 200 else text[:197] + '...'
+
+
+def _retryable(e):
+    """Whether a failed request to MAST is worth trying again: timeouts, lost
+    connections and server errors are; client errors such as 404 are not."""
+    if isinstance(e, requests.exceptions.HTTPError):
+        return e.response is None or e.response.status_code >= 500 or e.response.status_code in (408, 429)
+    return isinstance(e, (requests.exceptions.RequestException, MastTimeoutError, RemoteServiceError,
+                          ConnectionError, TimeoutError, _IncompleteDownload))
+
+
+def _with_retries(what, func, *args, console=True, **kwargs):
+    """Call ``func(*args, **kwargs)``, a request to MAST, and try again if it
+    fails in a way worth retrying (see ``_retryable``). Each failed attempt is
+    logged, and also shown in the terminal if ``console``; the error of the last
+    attempt is raised."""
+    wait = MAST_RETRY_WAIT
+    for attempt in range(1, MAST_ATTEMPTS + 1):
+        try:
+            return func(*args, **kwargs)
+        except Exception as e:
+            if attempt == MAST_ATTEMPTS or not _retryable(e):
+                raise
+            msg = f'{what}: {_describe(e)}; trying again in {wait} s (attempt {attempt + 1} of {MAST_ATTEMPTS}).'
+            logging.warning(msg)
+            if console:
+                tqdm.tqdm.write(msg)
+            time.sleep(wait)
+            wait *= 2
+
+
+# ---------------------------------------------------------------------------
+# Targets that fail despite the retries
+# ---------------------------------------------------------------------------
+
+_failed = []             # targets (or projects) that failed, in order
+_failed_in_a_row = 0
+
+
+class _Attempt:
+    """``with _Attempt(label) as attempt:`` runs one target's (or project's)
+    requests to MAST and downloads. If they fail despite the retries, the error
+    is logged, the rest of the block is skipped and the run carries on with the
+    next target (``attempt.ok`` is then False). The files downloaded so far are
+    kept, so running the script again picks up where it stopped."""
+
+    def __init__(self, label):
+        self.label = label
+        self.ok = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        global _failed_in_a_row
+        if exc_type is None:
+            self.ok = True
+            _failed_in_a_row = 0
+            return False
+        if not issubclass(exc_type, Exception):      # e.g. the forced quit (second Ctrl+C)
+            return False
+        _failed.append(self.label)
+        _failed_in_a_row += 1
+        msg = f'{self.label}: failed ({_describe(exc)}); skipped.'
+        # The traceback is logged only for errors other than MAST failing.
+        logging.error(msg, exc_info=None if _retryable(exc) else (exc_type, exc, tb))
+        tqdm.tqdm.write(msg)
+        if _failed_in_a_row == MAX_FAILED_IN_A_ROW:
+            msg = (f'{MAX_FAILED_IN_A_ROW} targets in a row failed, so MAST seems to be unavailable: '
+                   f'stopping. Run the script again later.')
+            logging.error(msg)
+            tqdm.tqdm.write(msg)
+        return True
+
+
+def _stop(remaining='targets'):
+    """Whether to stop before the next target (or project): after Ctrl+C, or
+    once ``MAX_FAILED_IN_A_ROW`` targets in a row have failed."""
+    if _stop_after_target:
+        logging.info(f'Download stopped by user. Remaining {remaining} skipped.')
+        return True
+    if _failed_in_a_row >= MAX_FAILED_IN_A_ROW:
+        logging.info(f'Download stopped as MAST seems to be unavailable. Remaining {remaining} skipped.')
+        return True
+    return False
+
+
+def _finish():
+    """List the targets that failed, if any, and exit with status 1 if so."""
+    if _failed:
+        msg = f'Failed and skipped: {", ".join(_failed)}. Run the script again to retry them.'
+        logging.warning(msg)
+        tqdm.tqdm.write(msg)
+        sys.exit(1)
+    logging.info('Finished.')
+
+
+# ---------------------------------------------------------------------------
 # Version check of files already downloaded
 # ---------------------------------------------------------------------------
 
 # MAST reprocesses files when STScI delivers new calibration reference files
 # (e.g. the darks for an observation date), often weeks after the observations
-# and usually without changing the file size, so astroquery's own check (by
-# size) keeps the old version. These primary-header keywords identify the
-# version instead: processing time (FLT/FLC only), processing date, calibration
-# context and software versions.
+# and usually without changing the file size, so a check by size keeps the old
+# version. These primary-header keywords identify the version instead:
+# processing time (FLT/FLC only), processing date, calibration context and
+# software versions.
 VERSION_KEYS = ('PROCTIME', 'DATE', 'CRDS_CTX', 'CAL_VER', 'OPUS_VER', 'CSYS_VER')
 MAST_DOWNLOAD_URL = 'https://mast.stsci.edu/api/v0.1/Download/file'
 VERSION_CHECK_THREADS = 8
@@ -134,7 +294,7 @@ def _remote_version(uri, max_bytes=2880 * 1000):
     the file only (MAST serves byte ranges): the primary header ends at its END card."""
     data, pos = b'', 0
     with requests.get(MAST_DOWNLOAD_URL, params={'uri': uri}, headers={'Range': f'bytes=0-{max_bytes - 1}'},
-                      stream=True, timeout=60) as response:
+                      stream=True, timeout=MAST_TIMEOUT) as response:
         response.raise_for_status()
         for chunk in response.iter_content(28800):
             data += chunk
@@ -150,9 +310,10 @@ def _version_change(path, uri):
     a different version, ``(False, '')`` if it is the same, or ``(None, reason)``
     if the archive copy could not be checked."""
     try:
-        remote = _remote_version(uri)
+        remote = _with_retries(f'{os.path.basename(path)} (version check)', _remote_version, uri,
+                               console=False)
     except Exception as e:
-        return None, f'could not read the archive copy ({e})'
+        return None, f'could not read the archive copy ({_describe(e)})'
     try:
         local = _version(fits.getheader(path, 0))
     except Exception as e:
@@ -161,45 +322,97 @@ def _version_change(path, uri):
     return bool(changes), ', '.join(changes)
 
 
-def _download_again(product, target_dir):
-    """Replace a local file with the archive's current version. It is downloaded
-    under a temporary name first, so a failed download leaves the old file in place."""
-    final = os.path.join(target_dir, product['productFilename'])
-    part = final + '.part'
-    status, msg, _ = Observations.download_file(product['dataURI'], local_path=part, cache=False)
-    if status == 'COMPLETE' and os.path.isfile(part):
-        os.replace(part, final)
-        return True
-    logging.error(f'{product["productFilename"]}: downloading the new version failed ({msg}); old file kept.')
-    if os.path.isfile(part):
-        os.remove(part)
-    return False
-
-
-def _update_reprocessed(target, target_dir, products):
-    """Download again any product already on disk that MAST has since reprocessed."""
-    existing = [p for p in products if os.path.isfile(os.path.join(target_dir, p['productFilename']))]
-    if not existing:
-        return
+def _reprocessed(target, target_dir, products):
+    """The products, among those already on disk, that MAST has reprocessed since
+    they were downloaded, as ``(product, changes)`` pairs, and the number that
+    could not be checked."""
+    if not products:
+        return [], 0
     with ThreadPoolExecutor(VERSION_CHECK_THREADS) as pool:
         results = list(pool.map(lambda p: _version_change(os.path.join(target_dir, p['productFilename']),
-                                                          p['dataURI']), existing))
-    n_new = 0
-    for product, (changed, detail) in zip(existing, results):
-        name = product['productFilename']
-        if changed is None:
-            logging.warning(f'{target}: {name}: {detail}; kept, unless its size differs.')
-        elif changed:
-            logging.info(f'{target}: {name}: MAST has a new version ({detail}); downloading it again.')
-            n_new += _download_again(product, target_dir)
-    if n_new:
-        tqdm.tqdm.write(f'{target}: {n_new} file(s) reprocessed by MAST since they were downloaded; '
+                                                          p['dataURI']), products))
+    changed, n_unchecked = [], 0
+    for product, (change, detail) in zip(products, results):
+        if change is None:
+            n_unchecked += 1
+            logging.warning(f'{target}: {product["productFilename"]}: {detail}; kept.')
+        elif change:
+            changed.append((product, detail))
+    if n_unchecked:
+        tqdm.tqdm.write(f'{target}: {n_unchecked} file(s) could not be checked for new versions (see the log); '
+                        f'kept for now.')
+    return changed, n_unchecked
+
+
+# ---------------------------------------------------------------------------
+# Downloads
+# ---------------------------------------------------------------------------
+
+def _expected_size(product):
+    """The size MAST lists for a product, in bytes, or None if it lists none."""
+    size = product['size'] if 'size' in product.colnames else None
+    if size is None or np.ma.is_masked(size) or int(size) <= 0:
+        return None
+    return int(size)
+
+
+def _fetch(product, path):
+    """Download a product to ``path``, trying again if a request fails. It is
+    written under a temporary name and renamed only once complete, so an
+    interrupted download never leaves a partial file or replaces a good one."""
+    part = path + '.part'
+
+    def attempt():
+        with requests.get(MAST_DOWNLOAD_URL, params={'uri': product['dataURI']}, stream=True,
+                          timeout=MAST_TIMEOUT) as response:
+            response.raise_for_status()
+            with open(part, 'wb') as f:
+                for chunk in response.iter_content(1 << 20):
+                    f.write(chunk)
+        size = _expected_size(product)
+        if size is not None and os.path.getsize(part) != size:
+            raise _IncompleteDownload(f'{os.path.getsize(part)} bytes received, {size} expected')
+
+    try:
+        _with_retries(product['productFilename'], attempt)
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+
+
+def _get_products(target, target_dir, products):
+    """Download the products not yet on disk, or whose size there differs from
+    the size MAST lists. Unless --new-only, those already on disk are checked
+    against MAST too, and the ones it has reprocessed since are downloaded again."""
+    new, incomplete, present = [], [], []
+    for p in products:
+        path = os.path.join(target_dir, p['productFilename'])
+        size = _expected_size(p)
+        if not os.path.isfile(path):
+            new.append((p, 'new'))
+        elif size is not None and os.path.getsize(path) != size:
+            incomplete.append((p, f'{os.path.getsize(path)} bytes on disk, MAST lists {size}'))
+        else:
+            present.append(p)
+    summary = f'{len(products)} file(s) at MAST: {len(new)} new, {len(incomplete)} incomplete here, '
+    if args.new_only:
+        reprocessed = []
+        summary += f'{len(present)} already here (not checked for new versions)'
+    else:
+        reprocessed, n_unchecked = _reprocessed(target, target_dir, present)
+        summary += (f'{len(reprocessed)} reprocessed by MAST since downloaded, '
+                    f'{len(present) - len(reprocessed) - n_unchecked} up to date, {n_unchecked} not checked')
+    logging.info(f'{target}: {summary}.')
+
+    to_get = new + incomplete + [(p, f'reprocessed by MAST: {changes}') for p, changes in reprocessed]
+    for product, why in to_get:
+        logging.info(f'{target}: downloading {product["productFilename"]} ({why}).')
+        _fetch(product, os.path.join(target_dir, product['productFilename']))
+    if reprocessed:
+        tqdm.tqdm.write(f'{target}: {len(reprocessed)} file(s) reprocessed by MAST since they were downloaded; '
                         f'new versions downloaded.')
 
-
-# ---------------------------------------------------------------------------
-# Shared download helper
-# ---------------------------------------------------------------------------
 
 def _drop_bad_obs(obs, bad):
     """Remove from ``obs`` the observation records whose dataURL contains a
@@ -210,7 +423,9 @@ def _drop_bad_obs(obs, bad):
     drop_inx = [i for i in range(len(obs)) if any(s.lower() in obs['dataURL'][i] for s in bad)]
     files = set()
     for i in drop_inx:
-        products = Observations.get_unique_product_list(str(obs['obsid'][i]))
+        obsid = str(obs['obsid'][i])
+        products = _with_retries(f'Product list of bad-listed observation {obsid}',
+                                 Observations.get_unique_product_list, obsid)
         files.update(name.lower() for name in products['productFilename'])
     if drop_inx:
         obs.remove_rows(drop_inx)
@@ -229,33 +444,31 @@ def _download_target(target, target_dir, target_obs, exclude=()):
     addition to the row-level filtering because MAST can expose the same
     exposure files as products of a different (e.g. HAP-association)
     observation record whose dataURL doesn't literally name the exposure.
+    The same file listed under several records is downloaded (and checked) once.
     """
-    for obsid in set(target_obs['obsid']):
-        product_list = Observations.get_unique_product_list(str(obsid))
+    # One request per observation record: MAST's time grows with the number of
+    # records in a request, so one request for all of them could exceed the timeout.
+    products, excluded = {}, set()
+    for obsid in sorted(set(target_obs['obsid'])):
+        product_list = _with_retries(f'{target}: product list of observation {obsid}',
+                                     Observations.get_unique_product_list, str(obsid))
         for subgroup in ('DRC', 'FLC', 'FLT'):
-            products = Observations.filter_products(
-                product_list,
-                productType='SCIENCE',
-                project=['CALWF3', 'CALACS'],
-                productSubGroupDescription=subgroup)
-            if len(exclude) > 0:
-                keep_inx = [i for i in range(len(products))
-                            if not any(s.lower() in products['productFilename'][i].lower()
-                                       for s in exclude)]
-                if len(keep_inx) < len(products):
-                    dropped = set(products['productFilename']) - set(products[keep_inx]['productFilename'])
-                    logging.info(f'Excluding bad-obs products: {", ".join(sorted(dropped))}')
-                products = products[keep_inx]
-            if len(products) == 0:
-                continue
-            logging.info(f'Downloading {", ".join(list(products["productFilename"]))}')
-            # Created only once there is something to download, so a target
-            # whose products were all excluded doesn't leave an empty dir.
-            os.makedirs(target_dir, exist_ok=True)
-            # Files already here are replaced if MAST has reprocessed them; astroquery
-            # then downloads any that are missing (or whose size differs) and skips the rest.
-            _update_reprocessed(target, target_dir, products)
-            Observations.download_products(products, download_dir=target_dir, flat=True)
+            for product in Observations.filter_products(product_list, productType='SCIENCE',
+                                                        project=['CALWF3', 'CALACS'],
+                                                        productSubGroupDescription=subgroup):
+                name = product['productFilename']
+                if any(s.lower() in name.lower() for s in exclude):
+                    excluded.add(name)
+                else:
+                    products.setdefault(name, product)
+    if excluded:
+        logging.info(f'{target}: excluding bad-obs products: {", ".join(sorted(excluded))}')
+    if not products:
+        return
+    # Created only once there is something to download, so a target whose
+    # products were all excluded doesn't leave an empty dir.
+    os.makedirs(target_dir, exist_ok=True)
+    _get_products(target, target_dir, list(products.values()))
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +509,14 @@ if args.archival:
     hcns_sample['Name'] = hcns_sample['Name'].str.upper()
     hcns_sample = hcns_sample.set_index('Name')
 
+    def _query_project(proj_id):
+        """A project's observation records (bad-listed ones removed), and the
+        names to exclude from its downloads."""
+        proj_obs = _with_retries(f'Project {proj_id} query', Observations.query_criteria,
+                                 proposal_id=[int(proj_id)], obs_collection='HST')
+        logging.info(f'Project {proj_id}: {len(proj_obs)} observation record(s) found.')
+        return proj_obs, list(archival_bad) + sorted(_drop_bad_obs(proj_obs, archival_bad))
+
     # -----------------------------------------------------------------
     # TSV-driven downloads: targeted per-row observation codes for
     # archival dwarfs identified in HCNS_Archival_Dwarfs.tsv.  Each row
@@ -322,8 +543,7 @@ if args.archival:
 
         proj_obs_cache = {}
         for _, row in usable.iterrows():
-            if _stop_after_target:
-                logging.info('Download stopped by user. Remaining tsv rows skipped.')
+            if _stop('tsv rows'):
                 break
 
             hcns_name = str(row['HCNS_Name']).strip()
@@ -331,31 +551,32 @@ if args.archival:
             codes = [c.strip().lower() for c in str(row['Codes (Observation ID)']).split(',') if c.strip()]
             proj_id = str(int(row['Proposal_ID']))
 
-            if proj_id not in proj_obs_cache:
-                logging.info(f'Querying MAST for project {proj_id} (tsv-driven).')
-                proj_obs = Observations.query_criteria(proposal_id=[int(proj_id)], obs_collection='HST')
-                bad_files = _drop_bad_obs(proj_obs, archival_bad)
-                proj_obs_cache[proj_id] = (proj_obs, list(archival_bad) + sorted(bad_files))
-            proj_obs, proj_exclude = proj_obs_cache[proj_id]
+            with _Attempt(f'{hcns_name} ({proj_id})') as attempt:
+                if proj_id not in proj_obs_cache:
+                    logging.info(f'Querying MAST for project {proj_id} (tsv-driven).')
+                    proj_obs_cache[proj_id] = _query_project(proj_id)
+                proj_obs, proj_exclude = proj_obs_cache[proj_id]
 
-            keep_inx = [i for i in range(len(proj_obs))
-                        if any(code in proj_obs['dataURL'][i] for code in codes)]
-            if not keep_inx:
-                logging.warning(f'{hcns_name}: none of the codes {codes} matched any '
-                                f'observation in project {proj_id}. Skipping.')
+                keep_inx = [i for i in range(len(proj_obs))
+                            if any(code in proj_obs['dataURL'][i] for code in codes)]
+                if not keep_inx:
+                    logging.warning(f'{hcns_name}: none of the codes {codes} matched any '
+                                    f'observation in project {proj_id}. Skipping.')
+                    continue
+                row_obs = proj_obs[keep_inx]
+
+                mast_names = sorted(set(row_obs['target_name']))
+                if other_name.upper() not in [n.upper() for n in mast_names]:
+                    logging.info(f'{hcns_name}: MAST target_name {mast_names} differs from '
+                                f'tsv Other_Names "{other_name}" (see {tsv_path}).')
+
+                logging.info(f'{hcns_name} ({other_name}): downloading proposal {proj_id}, codes {codes}.')
+                data_dir_tsv = os.path.abspath(os.path.join(code_dir, '..', 'data', 'archival', proj_id))
+                os.makedirs(data_dir_tsv, exist_ok=True)
+                _download_target(hcns_name, os.path.join(data_dir_tsv, hcns_name), row_obs,
+                                 exclude=proj_exclude)
+            if not attempt.ok:
                 continue
-            row_obs = proj_obs[keep_inx]
-
-            mast_names = sorted(set(row_obs['target_name']))
-            if other_name.upper() not in [n.upper() for n in mast_names]:
-                logging.info(f'{hcns_name}: MAST target_name {mast_names} differs from '
-                            f'tsv Other_Names "{other_name}" (see {tsv_path}).')
-
-            logging.info(f'{hcns_name} ({other_name}): downloading proposal {proj_id}, codes {codes}.')
-            data_dir_tsv = os.path.abspath(os.path.join(code_dir, '..', 'data', 'archival', proj_id))
-            os.makedirs(data_dir_tsv, exist_ok=True)
-            _download_target(hcns_name, os.path.join(data_dir_tsv, hcns_name), row_obs,
-                             exclude=proj_exclude)
 
             if other_name.upper() != hcns_name.upper() and other_name.upper() not in existing_map_entries:
                 new_map_lines.append(f'{other_name.upper()}\t{hcns_name.upper()}\n')
@@ -371,16 +592,15 @@ if args.archival:
     # each project's full observation list against the HCNS sample.
     # -----------------------------------------------------------------
     for proj_id in proj_ids:
-        if _stop_after_target:
-            logging.info('Download stopped by user. Remaining projects skipped.')
+        if _stop('projects'):
             break
 
         logging.info(f'Querying MAST for project {proj_id}.')
-        obs = Observations.query_criteria(
-            proposal_id=[int(proj_id)], obs_collection='HST')
-
-        # Apply bad-obs exclusions, to the records and to the files listed under them
-        proj_exclude = list(archival_bad) + sorted(_drop_bad_obs(obs, archival_bad))
+        with _Attempt(f'project {proj_id}') as attempt:
+            # Bad-obs exclusions are applied to the records and to the files listed under them
+            obs, proj_exclude = _query_project(proj_id)
+        if not attempt.ok:
+            continue
 
         # Normalise MAST target names: apply name map where available,
         # otherwise just uppercase.  This makes the cross-match case-insensitive
@@ -413,13 +633,15 @@ if args.archival:
 
         logging.info(f'Starting download for project {proj_id}.')
         for target in tqdm.tqdm(observed_targets, desc=proj_id):
-            if _stop_after_target:
-                logging.info('Download stopped by user. Remaining targets skipped.')
+            if _stop():
                 break
             logging.info(f'Target: {target}')
-            _download_target(target, os.path.join(data_dir, target),
-                             obs[obs['target_name'] == str(target)],
-                             exclude=proj_exclude)
+            with _Attempt(f'{target} ({proj_id})'):
+                _download_target(target, os.path.join(data_dir, target),
+                                 obs[obs['target_name'] == str(target)],
+                                 exclude=proj_exclude)
+
+    _finish()
 
 
 # ---------------------------------------------------------------------------
@@ -428,17 +650,23 @@ if args.archival:
 
 else:
     data_dir = os.path.abspath(os.path.join(code_dir, '..', 'data'))
+    bad_obs_list = np.loadtxt('bad_obs.list', dtype='str', ndmin=1)
 
     logging.info('Identifying HCNS data in MAST.')
-    HCNS_obs = Observations.query_criteria(
-        proposal_id=[18061], obs_collection='HST',
-        obs_title='Hubble Census of Nearby Satellites')
-
-    bad_obs_list = np.loadtxt('bad_obs.list', dtype='str', ndmin=1)
-    # Remove flagged observations before deduplicating targets so that no data
-    # from bad visits is downloaded, even if the target itself is otherwise valid;
-    # the files listed under them are excluded by name too.
-    hcns_exclude = list(bad_obs_list) + sorted(_drop_bad_obs(HCNS_obs, bad_obs_list))
+    try:
+        HCNS_obs = _with_retries('HCNS programme query', Observations.query_criteria,
+                                 proposal_id=[18061], obs_collection='HST',
+                                 obs_title='Hubble Census of Nearby Satellites')
+        logging.info(f'{len(HCNS_obs)} HCNS observation record(s) found.')
+        # Remove flagged observations before deduplicating targets so that no data
+        # from bad visits is downloaded, even if the target itself is otherwise valid;
+        # the files listed under them are excluded by name too.
+        hcns_exclude = list(bad_obs_list) + sorted(_drop_bad_obs(HCNS_obs, bad_obs_list))
+    except Exception as e:
+        msg = f'Could not get the list of HCNS observations from MAST ({_describe(e)}). Run the script again later.'
+        logging.error(msg, exc_info=not _retryable(e))
+        tqdm.tqdm.write(msg)
+        sys.exit(1)
 
     if args.targets:
         good_obs_list = np.loadtxt('good_obs.list', dtype='str', ndmin=1)
@@ -453,10 +681,12 @@ else:
 
     logging.info('Starting data download.')
     for target in tqdm.tqdm(observed_targets):
-        if _stop_after_target:
-            logging.info('Download stopped by user. Remaining targets skipped.')
+        if _stop():
             break
         logging.info(f'Target: {target}')
-        _download_target(target, os.path.join(data_dir, target),
-                         HCNS_obs[HCNS_obs['target_name'] == str(target)],
-                         exclude=hcns_exclude)
+        with _Attempt(target):
+            _download_target(target, os.path.join(data_dir, target),
+                             HCNS_obs[HCNS_obs['target_name'] == str(target)],
+                             exclude=hcns_exclude)
+
+    _finish()
